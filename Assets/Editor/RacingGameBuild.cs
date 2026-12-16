@@ -39,6 +39,10 @@ namespace Race.EditorTools
                 return false;
             }
 
+            // GlobalObjectIdHash is internal in Netcode, so it is read by reflection.
+            FieldInfo hashField = typeof(NetworkObject).GetField("GlobalObjectIdHash",
+                BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+
             var seen = new Dictionary<uint, string>();
             bool unique = true;
 
@@ -55,7 +59,7 @@ namespace Race.EditorTools
                 generate.Invoke(networkObject, null);
                 EditorUtility.SetDirty(networkObject);
 
-                uint hash = networkObject.GlobalObjectIdHash;
+                uint hash = hashField != null ? (uint)hashField.GetValue(networkObject) : 0u;
                 Debug.Log($"[RacingGame] {path} GlobalObjectIdHash={hash}");
 
                 if (seen.TryGetValue(hash, out string other))
