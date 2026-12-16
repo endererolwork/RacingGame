@@ -31,6 +31,12 @@ namespace Race
         private float reverseSteer;
         private Rigidbody body;
 
+        // Progress check: catches karts that keep moving but never reach the next waypoint
+        // (for example circling off the track after a jump).
+        const float MaxTimeWithoutProgress = 10f;
+        private float timeSinceWaypoint;
+        private int lastWaypointIndex;
+
         public void AddDriverData(AIDriverData data) => driverData = data;
         public void AddCircuit(Circuit circuit) => this.circuit = circuit;
 
@@ -59,6 +65,7 @@ namespace Race
             if (driftTimer == null) return; // Start has not run yet
 
             driftTimer.Tick(deltaTime);
+            if (CheckProgress(deltaTime)) return;
             if (HandleStuck(deltaTime)) return;
             if (circuit.waypoints.Length == 0)
             {
@@ -160,6 +167,22 @@ namespace Race
             return true;
         }
 
+        bool CheckProgress(float deltaTime)
+        {
+            if (currentWaypointIndex != lastWaypointIndex)
+            {
+                lastWaypointIndex = currentWaypointIndex;
+                timeSinceWaypoint = 0f;
+                return false;
+            }
+
+            timeSinceWaypoint += deltaTime;
+            if (timeSinceWaypoint < MaxTimeWithoutProgress) return false;
+
+            ResetToTrack();
+            return true;
+        }
+
         void StartWindow()
         {
             windowTimer = 0f;
@@ -170,6 +193,13 @@ namespace Race
         void ResetToTrack()
         {
             failedAttempts = 0;
+            timeSinceWaypoint = 0f;
+
+            // Only the machine that simulates the kart may move it; elsewhere the server
+            // would pull it back anyway.
+            var networkObject = GetComponent<Unity.Netcode.NetworkObject>();
+            if (networkObject != null && networkObject.IsSpawned && !networkObject.NetworkManager.IsServer) return;
+
             int count = circuit.waypoints.Length;
             Vector3 from = circuit.waypoints[(currentWaypointIndex - 1 + count) % count].position;
             Vector3 to = circuit.waypoints[currentWaypointIndex].position;

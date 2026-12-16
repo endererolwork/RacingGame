@@ -57,10 +57,12 @@ namespace Race.EditorTools
                     continue;
                 }
 
+                uint before = hashField != null ? (uint)hashField.GetValue(networkObject) : 0u;
                 generate?.Invoke(networkObject, null);
-                EditorUtility.SetDirty(networkObject);
-
                 uint hash = hashField != null ? (uint)hashField.GetValue(networkObject) : 0u;
+
+                // Only save when the id really changed, so builds do not rewrite the prefabs.
+                if (hash != before) EditorUtility.SetDirty(networkObject);
                 Debug.Log($"[RacingGame] {path} GlobalObjectIdHash={hash}");
 
                 if (seen.TryGetValue(hash, out string other))
