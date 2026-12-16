@@ -1,0 +1,96 @@
+using System.Collections.Generic;
+using System.Reflection;
+using Unity.Netcode;
+using UnityEditor;
+using UnityEditor.Build.Reporting;
+using UnityEngine;
+
+namespace Race.EditorTools
+{
+    /// <summary>
+    /// Build helpers, usable from the menu or from the command line:
+    /// Unity.exe -batchmode -quit -projectPath . -executeMethod Race.EditorTools.RacingGameBuild.BuildWindowsDevelopment
+    /// </summary>
+    public static class RacingGameBuild
+    {
+        const string BuildPath = "Builds/Windows/RacingGame.exe";
+
+        static readonly string[] Scenes = { "Assets/Scenes/Level1.unity" };
+
+        static readonly string[] NetworkPrefabs =
+        {
+            "Assets/Prefabs/Cars/Kart.prefab",
+            "Assets/Prefabs/Cars/RedCar.prefab",
+            "Assets/Prefabs/Cars/CarGray.prefab",
+        };
+
+        /// <summary>
+        /// Copied prefabs keep the NetworkObject id of the prefab they were copied from,
+        /// and Netcode then cannot tell them apart. This regenerates the ids.
+        /// </summary>
+        [MenuItem("RacingGame/Regenerate Network Prefab Ids")]
+        public static bool RegenerateNetworkPrefabIds()
+        {
+            MethodInfo generate = typeof(NetworkObject).GetMethod("GenerateGlobalObjectIdHash",
+                BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+            if (generate == null)
+            {
+                Debug.LogError("[RacingGame] NetworkObject.GenerateGlobalObjectIdHash not found");
+                return false;
+            }
+
+            var seen = new Dictionary<uint, string>();
+            bool unique = true;
+
+            foreach (string path in NetworkPrefabs)
+            {
+                var prefab = AssetDatabase.LoadAssetAtPath<GameObject>(path);
+                if (prefab == null || !prefab.TryGetComponent(out NetworkObject networkObject))
+                {
+                    Debug.LogError($"[RacingGame] {path} has no NetworkObject");
+                    unique = false;
+                    continue;
+                }
+
+                generate.Invoke(networkObject, null);
+                EditorUtility.SetDirty(networkObject);
+
+                uint hash = networkObject.GlobalObjectIdHash;
+                Debug.Log($"[RacingGame] {path} GlobalObjectIdHash={hash}");
+
+                if (seen.TryGetValue(hash, out string other))
+                {
+                    Debug.LogError($"[RacingGame] {path} has the same id as {other}");
+                    unique = false;
+                }
+
+                seen[hash] = path;
+            }
+
+            AssetDatabase.SaveAssets();
+            return unique;
+        }
+
+        [MenuItem("RacingGame/Build Windows (Development)")]
+        public static void BuildWindowsDevelopment()
+        {
+            bool idsOk = RegenerateNetworkPrefabIds();
+
+            BuildReport report = BuildPipeline.BuildPlayer(new BuildPlayerOptions
+            {
+                scenes = Scenes,
+                locationPathName = BuildPath,
+                target = BuildTarget.StandaloneWindows64,
+                options = BuildOptions.Development,
+            });
+
+            bool buildOk = report.summary.result == BuildResult.Succeeded;
+            Debug.Log($"[RacingGame] Build {report.summary.result}, {report.summary.totalErrors} errors, ids unique: {idsOk}");
+
+            if (Application.isBatchMode)
+            {
+                EditorApplication.Exit(buildOk && idsOk ? 0 : 1);
+            }
+        }
+    }
+}

@@ -32,6 +32,9 @@ namespace Race
         readonly Dictionary<ulong, int> slotByClient = new();
         NetworkManager networkManager;
 
+        public Circuit Circuit => circuit;
+        public AIDriverData DriverData => _aiDriverData;
+
         int PlayerSlots => Mathf.Min(maxPlayers, circuit.spawnPoints.Length);
 
         void Start()
