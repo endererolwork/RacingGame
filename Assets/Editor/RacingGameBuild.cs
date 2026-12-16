@@ -31,12 +31,13 @@ namespace Race.EditorTools
         [MenuItem("RacingGame/Regenerate Network Prefab Ids")]
         public static bool RegenerateNetworkPrefabIds()
         {
-            MethodInfo generate = typeof(NetworkObject).GetMethod("GenerateGlobalObjectIdHash",
-                BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+            // The method name differs between Netcode versions; OnValidate calls it in all of them.
+            const BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public;
+            MethodInfo generate = typeof(NetworkObject).GetMethod("GenerateGlobalObjectIdHash", flags)
+                                  ?? typeof(NetworkObject).GetMethod("OnValidate", flags);
             if (generate == null)
             {
-                Debug.LogError("[RacingGame] NetworkObject.GenerateGlobalObjectIdHash not found");
-                return false;
+                Debug.LogWarning("[RacingGame] Could not find a way to regenerate NetworkObject ids; reimport the car prefabs by hand");
             }
 
             // GlobalObjectIdHash is internal in Netcode, so it is read by reflection.
@@ -56,7 +57,7 @@ namespace Race.EditorTools
                     continue;
                 }
 
-                generate.Invoke(networkObject, null);
+                generate?.Invoke(networkObject, null);
                 EditorUtility.SetDirty(networkObject);
 
                 uint hash = hashField != null ? (uint)hashField.GetValue(networkObject) : 0u;

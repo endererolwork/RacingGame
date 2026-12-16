@@ -18,6 +18,14 @@ namespace Race
 
         private float previousYaw; // The yaw of the kart in the previous frame.
 
+        // Stuck recovery: if the kart barely moves for a while, reverse out.
+        const float StuckSpeed = 1f;      // m/s
+        const float StuckTime = 1.5f;     // seconds below StuckSpeed before reversing
+        const float ReverseTime = 1.2f;   // seconds of reversing
+        private Vector3 previousPosition;
+        private float stuckTimer;
+        private float reverseTimer;
+
         public void AddDriverData(AIDriverData data) => driverData = data;
         public void AddCircuit(Circuit circuit) => this.circuit = circuit;
 
@@ -29,6 +37,7 @@ namespace Race
             }
 
             previousYaw = transform.eulerAngles.y;
+            previousPosition = transform.position;
             driftTimer = new CountdownTimer(driverData.timeToDrift);
             driftTimer.OnTimerStart += () => IsBraking = true;
             driftTimer.OnTimerStop += () => IsBraking = false;
@@ -44,6 +53,7 @@ namespace Race
             if (driftTimer == null) return; // Start has not run yet
 
             driftTimer.Tick(deltaTime);
+            if (HandleStuck(deltaTime)) return;
             if (circuit.waypoints.Length == 0)
             {
                 return;
@@ -102,6 +112,31 @@ namespace Race
                 IsBraking = false;
             }
 
+        }
+    
+        /// <summary>Returns true while the AI is reversing out of a wall.</summary>
+        bool HandleStuck(float deltaTime)
+        {
+            float speed = (transform.position - previousPosition).magnitude / deltaTime;
+            previousPosition = transform.position;
+
+            if (reverseTimer > 0f)
+            {
+                reverseTimer -= deltaTime;
+                // Steer the opposite way to the next waypoint so the nose swings towards it
+                Vector3 toNext = circuit.waypoints[currentWaypointIndex].position - transform.position;
+                float turn = Vector3.SignedAngle(transform.forward, toNext, Vector3.up);
+                Move = new Vector2(turn > 0f ? -1f : 1f, -1f);
+                IsBraking = false;
+                return true;
+            }
+
+            stuckTimer = speed < StuckSpeed ? stuckTimer + deltaTime : 0f;
+            if (stuckTimer < StuckTime) return false;
+
+            stuckTimer = 0f;
+            reverseTimer = ReverseTime;
+            return true;
         }
     }
 }

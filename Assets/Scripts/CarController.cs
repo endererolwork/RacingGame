@@ -60,6 +60,10 @@ namespace Race
         [SerializeField] CinemachineVirtualCamera playerCamera;
         [SerializeField] AudioListener playerAudioListener;
 
+        [Header("Recovery")]
+        [Tooltip("Put the kart back on the track if it falls this far below the last place it was grounded (m).")]
+        [SerializeField] float fallResetDistance = 25f;
+
         [Header("Netcode")]
         [Tooltip("Allowed difference between predicted and server position before a correction (m).")]
         [SerializeField] float reconciliationThreshold = 0.25f;
@@ -89,6 +93,10 @@ namespace Race
         KartInput[] inputBatch;
         bool hasNewServerInput;
 
+        Vector3 lastSafePosition;
+        Quaternion lastSafeRotation;
+        float safePoseTimer;
+
         public bool IsGrounded => motor == null || motor.IsGrounded;
         public Vector3 Velocity => motor?.LocalVelocity ?? Vector3.zero;
         public float MaxSpeed => maxSpeed;
@@ -105,6 +113,11 @@ namespace Race
                 centerOfMass != null ? centerOfMass.localPosition : rb.centerOfMass);
 
             if (input == null && playerInput != null) input = playerInput;
+
+            // Fast karts on thin track colliders need continuous collision detection.
+            rb.collisionDetectionMode = CollisionDetectionMode.ContinuousDynamic;
+            lastSafePosition = rb.position;
+            lastSafeRotation = rb.rotation;
 
             if (serverCube) serverCube.SetActive(false);
             if (clientCube) clientCube.SetActive(false);
@@ -139,8 +152,9 @@ namespace Race
         public override void OnNetworkSpawn()
         {
             bool isLocalPlayer = IsLocalPlayer;
-            playerCamera.Priority = isLocalPlayer ? 100 : 0;
-            playerAudioListener.enabled = isLocalPlayer;
+            // AI prefabs may not have a camera or listener assigned
+            if (playerCamera != null) playerCamera.Priority = isLocalPlayer ? 100 : 0;
+            if (playerAudioListener != null) playerAudioListener.enabled = isLocalPlayer;
 
             if (isLocalPlayer && input is IInputToggle toggle) toggle.Enable();
 
@@ -163,6 +177,7 @@ namespace Race
             {
                 // Someone else's kart: positions come from snapshots, physics must not move it.
                 interpolator = new SnapshotInterpolator();
+                rb.collisionDetectionMode = CollisionDetectionMode.ContinuousSpeculative;
                 rb.isKinematic = true;
                 rb.interpolation = RigidbodyInterpolation.None;
             }
@@ -230,6 +245,7 @@ namespace Race
             }
 
             motor.Simulate(tickInput, deltaTime);
+            if (IsServer) RecoverIfFallen(deltaTime);
         }
 
         void ISimulatedKart.AfterPhysicsStep(int tick)
@@ -303,6 +319,37 @@ namespace Race
             float dt = Time.fixedDeltaTime;
             KartInput offlineInput = SampleInput(0, dt);
             motor.Simulate(offlineInput, dt);
+            RecoverIfFallen(dt);
+        }
+
+        /// <summary>
+        /// Remembers where the kart last drove on solid ground and puts it back there if it
+        /// falls through or off the track. Runs where the kart is authoritative (server or
+        /// offline); the owning client is corrected by the normal reconciliation.
+        /// </summary>
+        void RecoverIfFallen(float deltaTime)
+        {
+            if (motor.IsGrounded)
+            {
+                safePoseTimer += deltaTime;
+                if (safePoseTimer >= 1f)
+                {
+                    safePoseTimer = 0f;
+                    lastSafePosition = rb.position;
+                    lastSafeRotation = Quaternion.Euler(0f, rb.rotation.eulerAngles.y, 0f);
+                }
+                return;
+            }
+
+            if (rb.position.y > lastSafePosition.y - fallResetDistance) return;
+
+            new KartState
+            {
+                Position = lastSafePosition + Vector3.up,
+                Rotation = lastSafeRotation,
+                Velocity = Vector3.zero,
+                AngularVelocity = Vector3.zero
+            }.ApplyTo(rb);
         }
 
         void Update()
