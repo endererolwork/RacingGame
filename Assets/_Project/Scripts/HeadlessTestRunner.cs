@@ -140,7 +140,8 @@ namespace Kart {
                 return;
             }
 
-            distanceDriven += Vector3.Distance(lastPosition, position);
+            float step = Vector3.Distance(lastPosition, position);
+            if (step < 20f) distanceDriven += step; // ignore teleports (resets, corrections)
             lastPosition = position;
             maxSpeed = Mathf.Max(maxSpeed, speed);
         }

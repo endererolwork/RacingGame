@@ -31,11 +31,14 @@ namespace Race
         private float reverseSteer;
         private Rigidbody body;
 
-        // Progress check: catches karts that keep moving but never reach the next waypoint
-        // (for example circling off the track after a jump).
-        const float MaxTimeWithoutProgress = 10f;
-        private float timeSinceWaypoint;
-        private int lastWaypointIndex;
+        // Progress check: catches karts that keep moving but get no closer to the next
+        // waypoint (for example circling off the track after a jump). Waypoints can be
+        // hundreds of metres apart, so this looks at distance gained, not time per waypoint.
+        const float MaxTimeWithoutProgress = 6f;
+        const float MinProgress = 3f;          // metres closer to the waypoint that count as progress
+        private float timeWithoutProgress;
+        private float bestDistanceToWaypoint = float.MaxValue;
+        private int lastWaypointIndex = -1;
 
         public void AddDriverData(AIDriverData data) => driverData = data;
         public void AddCircuit(Circuit circuit) => this.circuit = circuit;
@@ -169,15 +172,18 @@ namespace Race
 
         bool CheckProgress(float deltaTime)
         {
-            if (currentWaypointIndex != lastWaypointIndex)
+            float distance = Vector3.Distance(transform.position, circuit.waypoints[currentWaypointIndex].position);
+
+            if (currentWaypointIndex != lastWaypointIndex || distance < bestDistanceToWaypoint - MinProgress)
             {
                 lastWaypointIndex = currentWaypointIndex;
-                timeSinceWaypoint = 0f;
+                bestDistanceToWaypoint = distance;
+                timeWithoutProgress = 0f;
                 return false;
             }
 
-            timeSinceWaypoint += deltaTime;
-            if (timeSinceWaypoint < MaxTimeWithoutProgress) return false;
+            timeWithoutProgress += deltaTime;
+            if (timeWithoutProgress < MaxTimeWithoutProgress) return false;
 
             ResetToTrack();
             return true;
@@ -189,11 +195,15 @@ namespace Race
             windowStartPosition = transform.position;
         }
 
-        /// <summary>Last resort: put the kart on the previous waypoint, facing the next one.</summary>
+        /// <summary>
+        /// Last resort: put the kart back on the line between the previous and the next
+        /// waypoint, at the point closest to where it is, facing the next waypoint.
+        /// </summary>
         void ResetToTrack()
         {
             failedAttempts = 0;
-            timeSinceWaypoint = 0f;
+            timeWithoutProgress = 0f;
+            bestDistanceToWaypoint = float.MaxValue;
 
             // Only the machine that simulates the kart may move it; elsewhere the server
             // would pull it back anyway.
@@ -203,14 +213,34 @@ namespace Race
             int count = circuit.waypoints.Length;
             Vector3 from = circuit.waypoints[(currentWaypointIndex - 1 + count) % count].position;
             Vector3 to = circuit.waypoints[currentWaypointIndex].position;
-            Vector3 direction = Vector3.ProjectOnPlane(to - from, Vector3.up);
+            Vector3 leg = to - from;
+
+            float t = leg.sqrMagnitude > 0.01f
+                ? Mathf.Clamp01(Vector3.Dot(transform.position - from, leg) / leg.sqrMagnitude)
+                : 0f;
+            Vector3 target = from + leg * t;
+
+            // The line between waypoints ignores hills, so find the ground under the point.
+            const float ProbeHeight = 60f;
+            if (Physics.Raycast(target + Vector3.up * ProbeHeight, Vector3.down, out RaycastHit hit,
+                    ProbeHeight * 2f, Physics.DefaultRaycastLayers, QueryTriggerInteraction.Ignore)
+                && hit.rigidbody == null)
+            {
+                target = hit.point;
+            }
+            else
+            {
+                target = from; // waypoints are known to be on the track
+            }
+
+            Vector3 direction = Vector3.ProjectOnPlane(leg, Vector3.up);
             Quaternion rotation = direction.sqrMagnitude > 0.01f ? Quaternion.LookRotation(direction) : transform.rotation;
 
             if (body != null)
             {
                 new KartState
                 {
-                    Position = from + Vector3.up,
+                    Position = target + Vector3.up * 1.5f,
                     Rotation = rotation,
                     Velocity = Vector3.zero,
                     AngularVelocity = Vector3.zero
