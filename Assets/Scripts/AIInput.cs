@@ -18,13 +18,18 @@ namespace Race
 
         private float previousYaw; // The yaw of the kart in the previous frame.
 
-        // Stuck recovery: if the kart barely moves for a while, reverse out.
-        const float StuckSpeed = 1f;      // m/s
-        const float StuckTime = 1.5f;     // seconds below StuckSpeed before reversing
-        const float ReverseTime = 1.2f;   // seconds of reversing
-        private Vector3 previousPosition;
-        private float stuckTimer;
+        // Stuck recovery. Speed alone misses a kart that shakes against a wall, so look at
+        // how far it really got over a time window instead.
+        const float StuckWindow = 2f;        // seconds per check
+        const float StuckDistance = 4f;      // metres it must cover in one window
+        const float ReverseTime = 1.5f;      // seconds of reversing per attempt
+        const int AttemptsBeforeReset = 2;   // failed reverse attempts before jumping back to the track
+        private Vector3 windowStartPosition;
+        private float windowTimer;
         private float reverseTimer;
+        private int failedAttempts;
+        private float reverseSteer;
+        private Rigidbody body;
 
         public void AddDriverData(AIDriverData data) => driverData = data;
         public void AddCircuit(Circuit circuit) => this.circuit = circuit;
@@ -37,7 +42,8 @@ namespace Race
             }
 
             previousYaw = transform.eulerAngles.y;
-            previousPosition = transform.position;
+            windowStartPosition = transform.position;
+            body = GetComponent<Rigidbody>();
             driftTimer = new CountdownTimer(driverData.timeToDrift);
             driftTimer.OnTimerStart += () => IsBraking = true;
             driftTimer.OnTimerStop += () => IsBraking = false;
@@ -114,29 +120,75 @@ namespace Race
 
         }
     
-        /// <summary>Returns true while the AI is reversing out of a wall.</summary>
+        /// <summary>Returns true while the AI is recovering from being stuck.</summary>
         bool HandleStuck(float deltaTime)
         {
-            float speed = (transform.position - previousPosition).magnitude / deltaTime;
-            previousPosition = transform.position;
-
             if (reverseTimer > 0f)
             {
                 reverseTimer -= deltaTime;
-                // Steer the opposite way to the next waypoint so the nose swings towards it
-                Vector3 toNext = circuit.waypoints[currentWaypointIndex].position - transform.position;
-                float turn = Vector3.SignedAngle(transform.forward, toNext, Vector3.up);
-                Move = new Vector2(turn > 0f ? -1f : 1f, -1f);
+                Move = new Vector2(reverseSteer, -1f);
                 IsBraking = false;
+                if (reverseTimer <= 0f) StartWindow();
                 return true;
             }
 
-            stuckTimer = speed < StuckSpeed ? stuckTimer + deltaTime : 0f;
-            if (stuckTimer < StuckTime) return false;
+            windowTimer += deltaTime;
+            if (windowTimer < StuckWindow) return false;
 
-            stuckTimer = 0f;
+            bool moved = (transform.position - windowStartPosition).sqrMagnitude > StuckDistance * StuckDistance;
+            StartWindow();
+
+            if (moved)
+            {
+                failedAttempts = 0;
+                return false;
+            }
+
+            failedAttempts++;
+            if (failedAttempts > AttemptsBeforeReset)
+            {
+                ResetToTrack();
+                return false;
+            }
+
+            // Reverse with the wheels turned away from the next waypoint, so the nose swings
+            // towards it. Alternate the side on each attempt in case the first one hits a wall too.
+            Vector3 toNext = circuit.waypoints[currentWaypointIndex].position - transform.position;
+            float turn = Vector3.SignedAngle(transform.forward, toNext, Vector3.up);
+            reverseSteer = (turn > 0f ? -1f : 1f) * (failedAttempts % 2 == 1 ? 1f : -1f);
             reverseTimer = ReverseTime;
             return true;
+        }
+
+        void StartWindow()
+        {
+            windowTimer = 0f;
+            windowStartPosition = transform.position;
+        }
+
+        /// <summary>Last resort: put the kart on the previous waypoint, facing the next one.</summary>
+        void ResetToTrack()
+        {
+            failedAttempts = 0;
+            int count = circuit.waypoints.Length;
+            Vector3 from = circuit.waypoints[(currentWaypointIndex - 1 + count) % count].position;
+            Vector3 to = circuit.waypoints[currentWaypointIndex].position;
+            Vector3 direction = Vector3.ProjectOnPlane(to - from, Vector3.up);
+            Quaternion rotation = direction.sqrMagnitude > 0.01f ? Quaternion.LookRotation(direction) : transform.rotation;
+
+            if (body != null)
+            {
+                new KartState
+                {
+                    Position = from + Vector3.up,
+                    Rotation = rotation,
+                    Velocity = Vector3.zero,
+                    AngularVelocity = Vector3.zero
+                }.ApplyTo(body);
+            }
+
+            previousYaw = rotation.eulerAngles.y;
+            StartWindow();
         }
     }
 }
