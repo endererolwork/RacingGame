@@ -4,17 +4,12 @@ using Utilities;
 
 namespace Race
 {
-    public class AIInput : MonoBehaviour, IDrive
+    public class AIInput : MonoBehaviour, ITickedDrive
     {
         public Circuit circuit;
         public AIDriverData driverData;
         public Vector2 Move { get; private set; }
         public bool IsBraking { get; private set; }
-
-        public void Enable()
-        {
-            
-        }
 
         private int currentWaypointIndex;
         private int currentCornerIndex;
@@ -30,7 +25,7 @@ namespace Race
         {
             if (circuit == null || driverData == null)
             {
-                throw new ArgumentNullException("AIINPUT requires a circut and driver data to be set.");
+                throw new InvalidOperationException("AIInput needs a circuit and driver data before Start.");
             }
 
             previousYaw = transform.eulerAngles.y;
@@ -42,9 +37,13 @@ namespace Race
 
         }
 
-        private void Update()
+        // Called by the kart right before each simulation tick, so the AI decides at the
+        // same rate the kart moves (and only on the machine that simulates it).
+        public void OnSimulationTick(float deltaTime)
         {
-            driftTimer.Tick(Time.deltaTime);
+            if (driftTimer == null) return; // Start has not run yet
+
+            driftTimer.Tick(deltaTime);
             if (circuit.waypoints.Length == 0)
             {
                 return;
@@ -52,7 +51,7 @@ namespace Race
 
             float currentYaw = transform.eulerAngles.y;  // Calculate angular velocity
             float deltaYaw = Mathf.DeltaAngle(previousYaw, currentYaw); // Make sure the values are in the right order.
-            float angularVelocity = deltaYaw / Time.deltaTime;
+            float angularVelocity = deltaYaw / deltaTime;
             previousYaw = currentYaw;
 
             Vector3 toNextPoint = circuit.waypoints[currentWaypointIndex].position - transform.position;

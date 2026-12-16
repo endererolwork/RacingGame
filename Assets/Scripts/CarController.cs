@@ -1,549 +1,330 @@
-using System;
-using System.Collections;
-using System.Collections.Generic;
-using System.Linq;
 using Cinemachine;
-using Kart;
-using TMPro;
 using Unity.Netcode;
 using UnityEngine;
-using UnityEngine.LowLevel;
-using Utilities;
-
 
 namespace Race
 {
-    [System.Serializable]
-    public class AxleInfo
+    /// <summary>
+    /// The kart component. It holds the tuning values and wires the parts together:
+    /// <list type="bullet">
+    /// <item><see cref="KartMotor"/> - driving physics</item>
+    /// <item><see cref="ClientPrediction"/> - local player prediction and reconciliation</item>
+    /// <item><see cref="ServerInputBuffer"/> - server side input queue for client karts</item>
+    /// <item><see cref="SnapshotInterpolator"/> - smooth movement for everyone else's karts</item>
+    /// </list>
+    /// Networking model: the server is the authority. The owning client predicts its own
+    /// kart, the server simulates every kart with the inputs it receives and sends states
+    /// back, and other clients see interpolated snapshots.
+    /// Works offline too (no NetworkManager): then it simply drives in FixedUpdate.
+    /// </summary>
+    [RequireComponent(typeof(Rigidbody))]
+    public class CarController : NetworkBehaviour, ISimulatedKart
     {
-        public WheelCollider leftWheel;
-        public WheelCollider rightWheel;
-        public bool motor;
-        public bool steering;
-        public WheelFrictionCurve originalForwardFriction;
-        public WheelFrictionCurve originalSidewaysFriction;
-    }
-    
-    // Network variables should be value objects
-    public struct InputPayload : INetworkSerializable {
-        public int tick;
-        public DateTime timestamp;
-        public ulong networkObjectId;
-        public Vector3 inputVector;
-        public Vector3 position;
-        
-        public void NetworkSerialize<T>(BufferSerializer<T> serializer) where T : IReaderWriter {
-            serializer.SerializeValue(ref tick);
-            serializer.SerializeValue(ref timestamp);
-            serializer.SerializeValue(ref networkObjectId);
-            serializer.SerializeValue(ref inputVector);
-            serializer.SerializeValue(ref position);
-        }
-    }
+        [Header("Axle Information")]
+        [SerializeField] AxleInfo[] axleInfos;
 
-    public struct StatePayload : INetworkSerializable {
-        public int tick;
-        public ulong networkObjectId;
-        public Vector3 position;
-        public Quaternion rotation;
-        public Vector3 velocity;
-        public Vector3 angularVelocity;
-        
-        public void NetworkSerialize<T>(BufferSerializer<T> serializer) where T : IReaderWriter {
-            serializer.SerializeValue(ref tick);
-            serializer.SerializeValue(ref networkObjectId);
-            serializer.SerializeValue(ref position);
-            serializer.SerializeValue(ref rotation);
-            serializer.SerializeValue(ref velocity);
-            serializer.SerializeValue(ref angularVelocity);
-        }
-    }
+        [Header("Motor Attributes")]
+        [SerializeField] float maxMotorTorque = 3000f;
+        [SerializeField] float maxSpeed = 60f;
+        [Tooltip("How quickly the kart reaches the target speed (1/s).")]
+        [SerializeField] float accelerationResponse = 1f;
 
-    public class CarController : NetworkBehaviour
-    {
-        [Header("Axle Information")] [SerializeField]
-        AxleInfo[] axleInfos;
+        [Header("Steering Attributes")]
+        [SerializeField] float maxSteeringAngle = 30f;
+        [SerializeField] AnimationCurve turnCurve = AnimationCurve.Linear(0f, 1f, 1f, 0.5f);
+        [SerializeField] float turnStrength = 1500f;
 
-        [Header("Motor Attributes")] [SerializeField]
-        float maxMotorTorque = 3000f;
-
-        [SerializeField] float maxSpeed;
-
-        [Header("Steering Attributes")] [SerializeField]
-        float maxSteeringAngle = 30f;
-
-        [SerializeField] private AnimationCurve turnCurve;
-        [SerializeField] private float turnStrength = 1500f;
-
-        [Header("Braking and Drifting Attributes")] [SerializeField]
-        private float driftSteeringMultiplier = 1.5f; //change steering when drifting
-
+        [Header("Braking and Drifting Attributes")]
+        [SerializeField] float driftSteeringMultiplier = 1.5f;
+        [Tooltip("Wheel friction multiplier while drifting.")]
+        [SerializeField, Range(0.1f, 1f)] float driftStiffness = 0.5f;
         [SerializeField] float brakeTorque = 10000f;
+        [Tooltip("How quickly forward speed drops while braking (1/s).")]
+        [SerializeField] float brakeDeceleration = 1.5f;
 
-        [Header("Physics")] [SerializeField] private Transform centerOfMass;
-        [SerializeField] private float downForce = 100f;
-        [SerializeField] private float gravity = Physics.gravity.y;
-        [SerializeField] private float lateralGScale = 10f; //Scaling factor for lateral G forces;
+        [Header("Physics")]
+        [SerializeField] Transform centerOfMass;
+        [SerializeField] float downForce = 100f;
+        [Tooltip("Extra vertical acceleration while airborne (negative = down).")]
+        [SerializeField] float gravity = -9.81f;
+        [SerializeField] float lateralGScale = 10f;
+        [SerializeField] float centerOfMassShift = -0.5f;
+        [SerializeField] float centerOfMassShiftSpeed = 2f;
 
-        [Header("Banking")] [SerializeField] private float maxBankAngle = 5f;
-        [SerializeField] private float bankSpeed = 2f;
+        [Header("Banking")]
+        [SerializeField] float maxBankAngle = 5f;
+        [SerializeField] float bankSpeed = 2f;
 
-        [Header("References")] [SerializeField]
-        private InputReader playerInput;
-        [SerializeField] private Circuit circuit;
-        [SerializeField] private AIDriverData driverdata;
-        [SerializeField] private CinemachineVirtualCamera playerCamera;
-        [SerializeField] private AudioListener playerAudioListener;
-        
-        IDrive input;
-        Rigidbody rb;
+        [Header("References")]
+        [SerializeField] InputReader playerInput;
+        [SerializeField] CinemachineVirtualCamera playerCamera;
+        [SerializeField] AudioListener playerAudioListener;
 
-        private float brakeVelocity;
-        private Vector3 kartVelocity;
-        private float driftVelocity;
-
-        private RaycastHit hit;
-
-        const float thresholdSpeed = 10f;
-        private const float centerOfMassOffset = -0.5f;
-        private Vector3 originalCentorOfMass;
-
-        public bool IsGrounded = true;
-        public Vector3 Velocity => kartVelocity; 
-        public float MaxSpeed => maxSpeed;
-        
-        // Netcode general
-        NetworkTimer networkTimer;
-        const float k_serverTickRate = 60f; // 60 FPS
-        const int k_bufferSize = 1024;
-        
-        // Netcode client specific
-        CircularBuffer<StatePayload> clientStateBuffer;
-        CircularBuffer<InputPayload> clientInputBuffer;
-        StatePayload lastServerState;
-        StatePayload lastProcessedState;
-        
-        ClientNetworkTransform clientNetworkTransform;
-        
-        // Netcode server specific
-        CircularBuffer<StatePayload> serverStateBuffer;
-        Queue<InputPayload> serverInputQueue;
-
-        [Header("Netcode")] 
-        [SerializeField] float reconciliationCooldownTime = 1f;
-        [SerializeField] float reconciliationThreshold = 10f;
-        [SerializeField] GameObject serverCube;
-        [SerializeField] GameObject clientCube;
-        [SerializeField] float extrapolationLimit = 0.5f;
-        [SerializeField] float extrapolationMultiplier = 1.2f;
-        CountdownTimer reconciliationTimer;
-        CountdownTimer extrapolationTimer;
-        StatePayload extrapolationState;
+        [Header("Netcode")]
+        [Tooltip("Allowed difference between predicted and server position before a correction (m).")]
+        [SerializeField] float reconciliationThreshold = 0.25f;
+        [Tooltip("Allowed difference between predicted and server rotation before a correction (deg).")]
+        [SerializeField] float reconciliationAngleThreshold = 5f;
+        [Tooltip("How far in the past other karts are drawn, so there is always a snapshot to blend to (s).")]
+        [SerializeField] float interpolationDelay = 0.1f;
+        [SerializeField] float maxExtrapolation = 0.25f;
+        [Tooltip("Send a state every N ticks.")]
+        [SerializeField, Min(1)] int stateSendInterval = 1;
+        [SerializeField, Range(1, KartInputBatch.MaxInputs)] int redundantInputs = 4;
+        [SerializeField] int maxReplayTicks = 120;
 
         [Header("Netcode Debug")]
-        [SerializeField] TextMeshPro networkText;
-        [SerializeField] TextMeshPro playerText;
-        [SerializeField] TextMeshPro serverRpcText;
-        [SerializeField] TextMeshPro clientRpcText;
+        [Tooltip("Shows a cube at the last server position of this kart.")]
+        [SerializeField] bool showNetworkDebug;
+        [SerializeField] GameObject serverCube;
+        [SerializeField] GameObject clientCube;
 
-        private void Awake()
+        Rigidbody rb;
+        KartMotor motor;
+        IDrive input;
+
+        ClientPrediction prediction;
+        ServerInputBuffer serverInputs;
+        SnapshotInterpolator interpolator;
+        KartInput[] inputBatch;
+        bool hasNewServerInput;
+
+        public bool IsGrounded => motor == null || motor.IsGrounded;
+        public Vector3 Velocity => motor?.LocalVelocity ?? Vector3.zero;
+        public float MaxSpeed => maxSpeed;
+        public int Corrections => prediction?.Corrections ?? 0;
+
+        bool IsNetworked => IsSpawned;
+        bool IsPredictedLocally => IsOwner && !IsServer;
+        bool IsSimulatedHere => IsServer || IsOwner;
+
+        void Awake()
         {
-            if (playerInput is IDrive driveInput)
-            {
-                input = driveInput;
-            }
-            
             rb = GetComponent<Rigidbody>();
-            input.Enable();
+            motor = new KartMotor(BuildSettings(), rb, axleInfos,
+                centerOfMass != null ? centerOfMass.localPosition : rb.centerOfMass);
 
-            rb.centerOfMass = centerOfMass.localPosition;
-            originalCentorOfMass = centerOfMass.localPosition;
+            if (input == null && playerInput != null) input = playerInput;
 
-            foreach (AxleInfo axleInfo in axleInfos)
-            {
-                axleInfo.originalForwardFriction = axleInfo.leftWheel.forwardFriction;
-                axleInfo.originalSidewaysFriction = axleInfo.leftWheel.sidewaysFriction;
-            }
-            
-            networkTimer = new NetworkTimer(k_serverTickRate);
-            clientStateBuffer = new CircularBuffer<StatePayload>(k_bufferSize);
-            clientInputBuffer = new CircularBuffer<InputPayload>(k_bufferSize);
-            
-            serverStateBuffer = new CircularBuffer<StatePayload>(k_bufferSize);
-            serverInputQueue = new Queue<InputPayload>();
-            
-            reconciliationTimer = new CountdownTimer(reconciliationCooldownTime);
-            extrapolationTimer = new CountdownTimer(extrapolationLimit);  // It turns extrapolation off
-            
-            reconciliationTimer.OnTimerStart += () => {
-                extrapolationTimer.Stop();
-            };
-            
-            extrapolationTimer.OnTimerStart += () => {
-                reconciliationTimer.Stop();
-                SwitchAuthorityMode(AuthorityMode.Server);
-            };
-            extrapolationTimer.OnTimerStop += () => {
-                extrapolationState = default;
-                SwitchAuthorityMode(AuthorityMode.Client);
-            };
-            
-        }
-        
-        void SwitchAuthorityMode(AuthorityMode mode) {
-            clientNetworkTransform.authorityMode = mode;
-            bool shouldSync = mode == AuthorityMode.Client;
-            clientNetworkTransform.SyncPositionX = shouldSync;
-            clientNetworkTransform.SyncPositionY = shouldSync;
-            clientNetworkTransform.SyncPositionZ = shouldSync;
+            if (serverCube) serverCube.SetActive(false);
+            if (clientCube) clientCube.SetActive(false);
         }
 
-        public void SetInput(IDrive input)
+        /// <summary>Lets a spawner give this kart another driver (for example an AI).</summary>
+        public void SetInput(IDrive driver) => input = driver;
+
+        KartMotorSettings BuildSettings() => new()
         {
-            this.input = input;
-        }
+            MaxMotorTorque = maxMotorTorque,
+            MaxSpeed = maxSpeed,
+            AccelerationResponse = accelerationResponse,
+            MaxSteeringAngle = maxSteeringAngle,
+            TurnCurve = turnCurve,
+            TurnStrength = turnStrength,
+            DriftSteeringMultiplier = driftSteeringMultiplier,
+            DriftStiffness = driftStiffness,
+            BrakeTorque = brakeTorque,
+            BrakeDeceleration = brakeDeceleration,
+            DownForce = downForce,
+            AirGravity = gravity,
+            LateralGScale = lateralGScale,
+            MaxBankAngle = maxBankAngle,
+            BankSpeed = bankSpeed,
+            CenterOfMassShift = centerOfMassShift,
+            CenterOfMassShiftSpeed = centerOfMassShiftSpeed,
+        };
 
+        #region Network lifecycle
 
         public override void OnNetworkSpawn()
         {
-            if (!IsOwner)
+            bool isLocalPlayer = IsLocalPlayer;
+            playerCamera.Priority = isLocalPlayer ? 100 : 0;
+            playerAudioListener.enabled = isLocalPlayer;
+
+            if (isLocalPlayer && input is IInputToggle toggle) toggle.Enable();
+
+            if (IsPredictedLocally)
             {
-                playerAudioListener.enabled = false;
-                playerCamera.Priority = 0;
+                prediction = new ClientPrediction
+                {
+                    PositionTolerance = reconciliationThreshold,
+                    RotationTolerance = reconciliationAngleThreshold
+                };
+                inputBatch = new KartInput[redundantInputs];
+            }
+
+            if (IsServer && !IsOwner)
+            {
+                serverInputs = new ServerInputBuffer();
+            }
+
+            if (!IsSimulatedHere)
+            {
+                // Someone else's kart: positions come from snapshots, physics must not move it.
+                interpolator = new SnapshotInterpolator();
+                rb.isKinematic = true;
+                rb.interpolation = RigidbodyInterpolation.None;
+            }
+
+            if (showNetworkDebug && IsOwner && serverCube) serverCube.SetActive(true);
+
+            KartSimulation.Register(this, NetworkManager);
+        }
+
+        public override void OnNetworkDespawn()
+        {
+            KartSimulation.Unregister(this);
+            if (IsLocalPlayer && input is IInputToggle toggle) toggle.Disable();
+        }
+
+        public override void OnDestroy()
+        {
+            KartSimulation.Unregister(this);
+            base.OnDestroy();
+        }
+
+        #endregion
+
+        #region Simulation (called by KartSimulation on every tick)
+
+        void ISimulatedKart.Reconcile(int tick, float deltaTime)
+        {
+            if (!IsPredictedLocally) return;
+            if (!prediction.NeedsCorrection(out KartState serverState)) return;
+
+            // Rewind to what the server says, then replay every input we sent after it.
+            serverState.ApplyTo(rb);
+            prediction.RecordState(serverState);
+
+            int firstTick = Mathf.Max(serverState.Tick + 1, tick - maxReplayTicks);
+            for (int replayTick = firstTick; replayTick < tick; replayTick++)
+            {
+                if (!prediction.TryGetInput(replayTick, out KartInput replayInput)) continue;
+
+                motor.Simulate(replayInput, deltaTime);
+                KartSimulation.StepPhysics();
+                prediction.RecordState(KartState.Capture(replayTick, rb));
+            }
+        }
+
+        void ISimulatedKart.ApplyInput(int tick, float deltaTime)
+        {
+            if (!IsSimulatedHere) return;
+
+            KartInput tickInput;
+            if (IsOwner)
+            {
+                tickInput = SampleInput(tick, deltaTime);
+
+                if (IsPredictedLocally)
+                {
+                    prediction.RecordInput(tickInput);
+                    SendInputs();
+                }
+            }
+            else
+            {
+                // Server simulating a client's kart
+                tickInput = serverInputs.Next(out hasNewServerInput);
+            }
+
+            motor.Simulate(tickInput, deltaTime);
+        }
+
+        void ISimulatedKart.AfterPhysicsStep(int tick)
+        {
+            if (IsPredictedLocally)
+            {
+                prediction.RecordState(KartState.Capture(tick, rb));
                 return;
             }
-            //networkText.SetText($"Player {NetworkManager.LocalClientId} Host: {NetworkManager.IsHost} Server: {IsServer} Client: {IsClient}");
-            if (!IsServer) serverRpcText.SetText("Not Server");
-            if (!IsClient) clientRpcText.SetText("Not Client");
-            
-            playerCamera.Priority = 100;
-            playerAudioListener.enabled = true;
-        }
-        
-        void Update() {
-            networkTimer.Update(Time.deltaTime);
-            reconciliationTimer.Tick(Time.deltaTime);
-            extrapolationTimer.Tick(Time.deltaTime);
-            Extraplolate();
 
-           // playerText.SetText($"Owner: {IsOwner} NetworkObjectId: {NetworkObjectId} Velocity: {kartVelocity.magnitude:F1}");
-            if (Input.GetKeyDown(KeyCode.Q)) {
-                transform.position += transform.forward * 20f;
-            }
+            if (!IsServer || tick % stateSendInterval != 0) return;
+
+            // Clients compare against the input tick, so only send a state that matches one.
+            int stateTick = IsOwner ? tick : serverInputs.LastProcessedTick;
+            bool ownerNeedsState = !IsOwner && hasNewServerInput;
+            StateClientRpc(tick, ownerNeedsState, KartState.Capture(stateTick, rb));
         }
 
-        private void FixedUpdate()
+        KartInput SampleInput(int tick, float deltaTime)
         {
-            while (networkTimer.ShouldTick()) {
-                HandleClientTick();
-                HandleServerTick();
-            }
-            
-            Extraplolate();
-        }
-        void HandleServerTick() {
-            if (!IsServer) return;
-             
-            var bufferIndex = -1;
-            InputPayload inputPayload = default;
-            while (serverInputQueue.Count > 0) {
-                inputPayload = serverInputQueue.Dequeue();
-                
-                bufferIndex = inputPayload.tick % k_bufferSize;
-                
-                StatePayload statePayload = ProcessMovement(inputPayload);
-                serverStateBuffer.Add(statePayload, bufferIndex);
-            }
-            
-            if (bufferIndex == -1) return;
-            SendToClientRpc(serverStateBuffer.Get(bufferIndex));
-            HandleExtrapolation(serverStateBuffer.Get(bufferIndex), CalculateLatencyInMillis(inputPayload));
+            if (input is ITickedDrive ticked) ticked.OnSimulationTick(deltaTime);
+
+            return input != null
+                ? KartInput.Create(tick, input.Move, input.IsBraking)
+                : new KartInput { Tick = tick };
         }
 
-        static float CalculateLatencyInMillis(InputPayload inputPayload) => (DateTime.Now - inputPayload.timestamp).Milliseconds / 1000f;
-
-        void Extraplolate() {
-            if (IsServer && extrapolationTimer.IsRunning) {
-                transform.position += extrapolationState.position.With(y: 0);
-            }
+        void SendInputs()
+        {
+            int count = prediction.CopyRecentInputs(inputBatch);
+            var batch = new KartInputBatch { Inputs = new KartInput[count] };
+            System.Array.Copy(inputBatch, batch.Inputs, count);
+            InputServerRpc(batch);
         }
 
-        void HandleExtrapolation(StatePayload latest, float latency) {
-            if (ShouldExtrapolate(latency)) {
-                // Calculate the arc the object would traverse in degrees
-                float axisLength = latency * latest.angularVelocity.magnitude * Mathf.Rad2Deg;
-                Quaternion angularRotation = Quaternion.AngleAxis(axisLength, latest.angularVelocity);
-                
-                if (extrapolationState.position != default) {
-                    latest = extrapolationState;
-                }
+        #endregion
 
-                // Update position and rotation based on extrapolation
-                var posAdjustment = latest.velocity * (1 + latency * extrapolationMultiplier);
-                extrapolationState.position = posAdjustment;
-                extrapolationState.rotation = angularRotation * transform.rotation;
-                extrapolationState.velocity = latest.velocity;
-                extrapolationState.angularVelocity = latest.angularVelocity;
-                extrapolationTimer.Start();
-            } else {
-                extrapolationTimer.Stop();
-            }
+        #region RPCs
+
+        [ServerRpc(Delivery = RpcDelivery.Unreliable)]
+        void InputServerRpc(KartInputBatch batch)
+        {
+            // RequireOwnership is on by default, so only the owner can drive this kart.
+            serverInputs?.Receive(batch.Inputs);
         }
 
-        bool ShouldExtrapolate(float latency) => latency < extrapolationLimit && latency > Time.fixedDeltaTime;
+        [ClientRpc(Delivery = RpcDelivery.Unreliable)]
+        void StateClientRpc(int serverTick, bool forOwner, KartState state)
+        {
+            if (IsServer) return; // host already has the real state
 
-        [ClientRpc]
-        void SendToClientRpc(StatePayload statePayload) {
-           // clientRpcText.SetText($"Received state from server Tick {statePayload.tick} Server POS: {statePayload.position}"); 
-            serverCube.transform.position = statePayload.position.With(y: 4);
-            if (!IsOwner) return;
-            lastServerState = statePayload;
-        }
-
-        void HandleClientTick() {
-            if (!IsClient || !IsOwner) return;
-
-            var currentTick = networkTimer.CurrentTick;
-            var bufferIndex = currentTick % k_bufferSize;
-            
-            InputPayload inputPayload = new InputPayload() {
-                tick = currentTick,
-                timestamp = DateTime.Now,
-                networkObjectId = NetworkObjectId,
-                inputVector = input.Move,
-                position = transform.position
-            };
-            
-            clientInputBuffer.Add(inputPayload, bufferIndex);
-            SendToServerRpc(inputPayload);
-            
-            StatePayload statePayload = ProcessMovement(inputPayload);
-            clientStateBuffer.Add(statePayload, bufferIndex);
-            
-            HandleServerReconciliation();
-        }
-
-        bool ShouldReconcile() {
-            bool isNewServerState = !lastServerState.Equals(default);
-            bool isLastStateUndefinedOrDifferent = lastProcessedState.Equals(default) 
-                                                   || !lastProcessedState.Equals(lastServerState);
-            
-            return isNewServerState && isLastStateUndefinedOrDifferent && !reconciliationTimer.IsRunning && !extrapolationTimer.IsRunning;
-        }
-
-        void HandleServerReconciliation() {
-            if (!ShouldReconcile()) return;
-
-            float positionError;
-            int bufferIndex;
-            
-            bufferIndex = lastServerState.tick % k_bufferSize;
-            if (bufferIndex - 1 < 0) return; // Not enough information to reconcile
-            
-            StatePayload rewindState = IsHost ? serverStateBuffer.Get(bufferIndex - 1) : lastServerState; // Host RPCs execute immediately, so we can use the last server state
-            StatePayload clientState = IsHost ? clientStateBuffer.Get(bufferIndex - 1) : clientStateBuffer.Get(bufferIndex);
-            positionError = Vector3.Distance(rewindState.position, clientState.position);
-
-            if (positionError > reconciliationThreshold) {
-                ReconcileState(rewindState);
-                reconciliationTimer.Start();
+            if (IsPredictedLocally)
+            {
+                if (forOwner) prediction.OnServerState(state);
+                UpdateDebugCube(state.Position);
+                return;
             }
 
-            lastProcessedState = rewindState;
+            interpolator?.Add(serverTick * (double)KartSimulation.DeltaTime, state);
         }
 
-        void ReconcileState(StatePayload rewindState) {
-            transform.position = rewindState.position;
-            transform.rotation = rewindState.rotation;
-            rb.velocity = rewindState.velocity;
-            rb.angularVelocity = rewindState.angularVelocity;
+        #endregion
 
-            if (!rewindState.Equals(lastServerState)) return;
-            
-            clientStateBuffer.Add(rewindState, rewindState.tick % k_bufferSize);
-            
-            // Replay all inputs from the rewind state to the current state
-            int tickToReplay = lastServerState.tick;
+        #region Frame update
 
-            while (tickToReplay < networkTimer.CurrentTick) {
-                int bufferIndex = tickToReplay % k_bufferSize;
-                StatePayload statePayload = ProcessMovement(clientInputBuffer.Get(bufferIndex));
-                clientStateBuffer.Add(statePayload, bufferIndex);
-                tickToReplay++;
-            }
-        }
-        
-        [ServerRpc]
-        void SendToServerRpc(InputPayload input) {
-            //serverRpcText.SetText($"Received input from client Tick: {input.tick} Client POS: {input.position}");
-            clientCube.transform.position = input.position.With(y: 4);
-            serverInputQueue.Enqueue(input);
+        void FixedUpdate()
+        {
+            // Offline / single player: no network tick, use Unity's physics loop.
+            if (IsNetworked) return;
+
+            float dt = Time.fixedDeltaTime;
+            KartInput offlineInput = SampleInput(0, dt);
+            motor.Simulate(offlineInput, dt);
         }
 
-        StatePayload ProcessMovement(InputPayload input) {
-            Move(input.inputVector);
-            
-            return new StatePayload() {
-                tick = input.tick,
-                networkObjectId = NetworkObjectId,
-                position = transform.position,
-                rotation = transform.rotation,
-                velocity = rb.velocity,
-                angularVelocity = rb.angularVelocity
-            };
-        }    
-            
-        
-        
-        public void Move(Vector2 inputVector) {
-            float verticalInput = AdjustInput(input.Move.y);
-            float horizontalInput = AdjustInput(input.Move.x);
-            
-            float motor = maxMotorTorque * verticalInput;
-            float steering = maxSteeringAngle * horizontalInput;
-
-            UpdateAxles(motor, steering);
-            UpdateBanking(horizontalInput);
-            
-            kartVelocity = transform.InverseTransformDirection(rb.velocity);
-
-            if (IsGrounded) {
-                HandleGroundedMovement(verticalInput, horizontalInput);
-            } else {
-                HandleAirborneMovement(verticalInput, horizontalInput);
-            }
-        }
-        
-                void HandleGroundedMovement(float verticalInput, float horizontalInput) {
-            // Turn logic
-            if (Mathf.Abs(verticalInput) > 0.1f || Mathf.Abs(kartVelocity.z) > 1) {
-                float turnMultiplier = Mathf.Clamp01(turnCurve.Evaluate(kartVelocity.magnitude / maxSpeed));
-                rb.AddTorque(Vector3.up * (horizontalInput * Mathf.Sign(kartVelocity.z) * turnStrength * 100f * turnMultiplier));
-            }
-            
-            // Acceleration Logic
-            if (!input.IsBraking) {
-                float targetSpeed = verticalInput * maxSpeed;
-                Vector3 forwardWithoutY = transform.forward.With(y: 0).normalized;
-                rb.velocity = Vector3.Lerp(rb.velocity, forwardWithoutY * targetSpeed,  networkTimer.MinTimeBetweenTics);
-            }
-            
-            // Downforce - always push the cart down, using lateral Gs to scale the force if the Kart is moving sideways fast
-            float speedFactor = Mathf.Clamp01(rb.velocity.magnitude / maxSpeed);
-            float lateralG = Mathf.Abs(Vector3.Dot(rb.velocity, transform.right));
-            float downForceFactor = Mathf.Max(speedFactor, lateralG / lateralGScale);
-            rb.AddForce(-transform.up * (downForce * rb.mass * downForceFactor));
-            
-            // Shift Center of Mass
-            float speed = rb.velocity.magnitude;
-            Vector3 centerOfMassAdjustment = (speed > thresholdSpeed) 
-                ? new Vector3(0f, 0f, Mathf.Abs(verticalInput) > 0.1f ? Mathf.Sign(verticalInput) * centerOfMassOffset : 0f)
-                : Vector3.zero;
-            rb.centerOfMass = originalCentorOfMass + centerOfMassAdjustment;
-        }
-
-        void HandleAirborneMovement(float verticalInput, float horizontalInput) {
-            // Apply gravity to the Kart while its airborne
-            rb.velocity = Vector3.Lerp(rb.velocity, rb.velocity + Vector3.down * gravity, Time.deltaTime * gravity);
-        }
-
-        void UpdateBanking(float horizontalInput) {
-            // Bank the Kart in the opposite direction of the turn
-            float targetBankAngle = horizontalInput * -maxBankAngle;
-            Vector3 currentEuler = transform.localEulerAngles;
-            currentEuler.z = Mathf.LerpAngle(currentEuler.z, targetBankAngle, Time.deltaTime * bankSpeed);
-            transform.localEulerAngles = currentEuler;
-        }
-
-        void UpdateAxles(float motor, float steering) {
-            foreach (AxleInfo axleInfo in axleInfos) {
-                HandleSteering(axleInfo, steering);
-                HandleMotor(axleInfo, motor);
-                HandleBrakesAndDrift(axleInfo);
-                UpdateWheelVisuals(axleInfo.leftWheel);
-                UpdateWheelVisuals(axleInfo.rightWheel);
-            }
-        }
-
-        void UpdateWheelVisuals(WheelCollider collider) {
-            if (collider.transform.childCount == 0) return;
-            
-            Transform visualWheel = collider.transform.GetChild(0);
-            
-            Vector3 position;
-            Quaternion rotation;
-            collider.GetWorldPose(out position, out rotation);
-            
-            visualWheel.transform.position = position;
-            visualWheel.transform.rotation = rotation;
-        }
-
-        void HandleSteering(AxleInfo axleInfo, float steering) {
-            if (axleInfo.steering) {
-                float steeringMultiplier = input.IsBraking ? driftSteeringMultiplier : 1f;
-                axleInfo.leftWheel.steerAngle = steering * steeringMultiplier;
-                axleInfo.rightWheel.steerAngle = steering * steeringMultiplier;
-            }
-        }
-        
-        void HandleMotor(AxleInfo axleInfo, float motor) {
-            if (axleInfo.motor) {
-                axleInfo.leftWheel.motorTorque = motor;
-                axleInfo.rightWheel.motorTorque = motor;
-            }
-        }
-
-        void HandleBrakesAndDrift(AxleInfo axleInfo) {
-            if (axleInfo.motor) {
-                if (input.IsBraking) {
-                    rb.constraints = RigidbodyConstraints.FreezeRotationX;
-
-                    float newZ = Mathf.SmoothDamp(rb.velocity.z, 0, ref brakeVelocity, 1f);
-                    rb.velocity = rb.velocity.With(z: newZ);
-                    
-                    axleInfo.leftWheel.brakeTorque = brakeTorque;
-                    axleInfo.rightWheel.brakeTorque = brakeTorque;
-                    ApplyDriftFriction(axleInfo.leftWheel);
-                    ApplyDriftFriction(axleInfo.rightWheel);
-                } else {
-                    rb.constraints = RigidbodyConstraints.None;
-                    
-                    axleInfo.leftWheel.brakeTorque = 0;
-                    axleInfo.rightWheel.brakeTorque = 0;
-                    ResetDriftFriction(axleInfo.leftWheel);
-                    ResetDriftFriction(axleInfo.rightWheel);
+        void Update()
+        {
+            if (IsNetworked && interpolator != null)
+            {
+                double renderTime = NetworkManager.ServerTime.Time - interpolationDelay;
+                if (interpolator.TrySample(renderTime, maxExtrapolation, out Vector3 position, out Quaternion rotation))
+                {
+                    transform.SetPositionAndRotation(position, rotation);
                 }
             }
         }
 
-        void ResetDriftFriction(WheelCollider wheel) {
-            AxleInfo axleInfo = axleInfos.FirstOrDefault(axle => axle.leftWheel == wheel || axle.rightWheel == wheel);
-            if (axleInfo == null) return;
-            
-            wheel.forwardFriction = axleInfo.originalForwardFriction;
-            wheel.sidewaysFriction = axleInfo.originalSidewaysFriction;
+        void LateUpdate() => motor.UpdateWheelVisuals();
+
+        void UpdateDebugCube(Vector3 serverPosition)
+        {
+            if (!showNetworkDebug || !serverCube) return;
+            serverCube.transform.position = serverPosition + Vector3.up * 4f;
         }
 
-        void ApplyDriftFriction(WheelCollider wheel) {
-            if (wheel.GetGroundHit(out var hit)) {
-                wheel.forwardFriction = UpdateFriction(wheel.forwardFriction);
-                wheel.sidewaysFriction = UpdateFriction(wheel.sidewaysFriction);
-                IsGrounded = true;
-            }
-        }
-
-        WheelFrictionCurve UpdateFriction(WheelFrictionCurve friction) {
-            friction.stiffness = input.IsBraking ? Mathf.SmoothDamp(friction.stiffness, .5f, ref driftVelocity, Time.deltaTime * 2f) : 1f;
-            return friction;
-        }
-
-        float AdjustInput(float input) {
-            return input switch {
-                >= .7f => 1f,
-                <= -.7f => -1f,
-                _ => input
-            };
-        }
-        
+        #endregion
     }
 }

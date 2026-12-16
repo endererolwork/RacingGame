@@ -24,6 +24,10 @@ namespace Kart {
             Hide();
         }
 
-        void Hide() => gameObject.SetActive(false);
+        void Hide() {
+            // The stats readout lives on its own object because this one is switched off.
+            new GameObject(nameof(NetworkStatsHud)).AddComponent<NetworkStatsHud>();
+            gameObject.SetActive(false);
+        }
     }
 }
